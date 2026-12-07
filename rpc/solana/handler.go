@@ -310,6 +310,91 @@ func (h *Handler) InquireChain(ctx context.Context, instruction, params string) 
 			return "", fmt.Errorf("failed to simulateTransaction, errMsg=%s", res.Error.Message)
 		}
 		return string(res.Result.Value), nil
+	case "simulateTransactionWithAccounts":
+		var input struct {
+			Transaction string   `json:"transaction"`
+			Addresses   []string `json:"addresses"`
+		}
+		decoder := json.NewDecoder(strings.NewReader(params))
+		decoder.DisallowUnknownFields()
+		if !json.Valid([]byte(params)) || decoder.Decode(&input) != nil || len(input.Addresses) == 0 {
+			return "", fmt.Errorf("invalid params")
+		}
+		tx, err := hex.DecodeString(strings.TrimPrefix(input.Transaction, "0x"))
+		if err != nil || len(tx) == 0 {
+			return "", fmt.Errorf("invalid params: transaction must be nonempty hex")
+		}
+		for _, address := range input.Addresses {
+			if !walletsolana.ValidStrictAddress(address) {
+				return "", fmt.Errorf("invalid params: invalid account address")
+			}
+		}
+		req := &BaseRequest{
+			JsonRPC: "2.0",
+			ID:      0,
+			Method:  "simulateTransaction",
+			Params: []interface{}{base64.StdEncoding.EncodeToString(tx), map[string]interface{}{
+				"encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": "confirmed",
+				"accounts": map[string]interface{}{"encoding": "base64", "addresses": input.Addresses},
+			}},
+		}
+		var res struct {
+			BaseResponse
+			Result json.RawMessage `json:"result"`
+		}
+		if err := h.rpc.Post(ctx, &res, "", req); err != nil {
+			return "", fmt.Errorf("failed to simulateTransaction: %w", err)
+		}
+		if res.Error.Code != 0 {
+			return "", fmt.Errorf("failed to simulateTransaction: code=%d message=%s", res.Error.Code, res.Error.Message)
+		}
+		var simulation struct {
+			Context *struct {
+				Slot *uint64 `json:"slot"`
+			} `json:"context"`
+			Value *struct {
+				Err      json.RawMessage `json:"err"`
+				Accounts []*struct {
+					Lamports *uint64 `json:"lamports"`
+				} `json:"accounts"`
+			} `json:"value"`
+		}
+		if err := json.Unmarshal(res.Result, &simulation); err != nil {
+			return "", fmt.Errorf("invalid simulation response: %w", err)
+		}
+		if simulation.Context == nil || simulation.Context.Slot == nil || simulation.Value == nil || len(simulation.Value.Err) == 0 {
+			return "", fmt.Errorf("invalid simulation response: missing context, value, or err")
+		}
+		type balance struct {
+			Address  string  `json:"address"`
+			Lamports *string `json:"lamports"`
+		}
+		output := struct {
+			Success    bool            `json:"success"`
+			Simulation json.RawMessage `json:"simulation"`
+			Balances   []balance       `json:"balances"`
+		}{Success: strings.TrimSpace(string(simulation.Value.Err)) == "null", Simulation: res.Result}
+		if output.Success {
+			if len(simulation.Value.Accounts) != len(input.Addresses) {
+				return "", fmt.Errorf("invalid simulation response: account count mismatch")
+			}
+			output.Balances = make([]balance, len(input.Addresses))
+			for i, account := range simulation.Value.Accounts {
+				output.Balances[i].Address = input.Addresses[i]
+				if account != nil {
+					if account.Lamports == nil {
+						return "", fmt.Errorf("invalid simulation response: missing lamports at account %d", i)
+					}
+					lamports := strconv.FormatUint(*account.Lamports, 10)
+					output.Balances[i].Lamports = &lamports
+				}
+			}
+		}
+		result, err := json.Marshal(output)
+		if err != nil {
+			return "", err
+		}
+		return string(result), nil
 	case "getAccountInfo":
 		account := params
 		req := &BaseRequest{
