@@ -265,6 +265,9 @@ func (h *Handler) CheckTx(ctx context.Context, hash string) (*chainrpc.TxResult,
 			"nonce": tx.Nonce,
 			"gas":   tx.GasLimit,
 		}
+		if tx.Value != "" {
+			params["value"] = tx.Value
+		}
 		reason := ""
 		err = h.rpc.CallContext(ctx, &reason, "eth_call", params, tx.BlockNumber) //"latest"
 		if err != nil {
